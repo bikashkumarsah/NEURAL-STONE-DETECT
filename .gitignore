@@ -1,11 +1,4 @@
-valid
-test
-train
-kidney-stone-dataset.zip
-YOLO_ANNOTATION_FIX.md
-VIT_DETR_REMOVAL_SUMMARY.md
-test_api.py
-DATASET_DETECTION_FIX.md
-README.roboflow.txt
-kaggle_training/__pycache__
-kaggle_training/models
+test/
+train/
+valid/
+node_modules/
