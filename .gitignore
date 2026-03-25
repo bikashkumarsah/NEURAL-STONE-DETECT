@@ -1,5 +1,32 @@
+# Datasets
 test/
 train/
 valid/
-node_modules/
+
+# Model weights
 *.pth
+
+# Dependencies
+node_modules/
+
+# Frontend build output
+kidney-stone-detection-app/build/
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Runtime output
+backend/uploads/
+uploads/
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# OS files
+.DS_Store

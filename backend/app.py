@@ -1,19 +1,25 @@
+import base64
+import io
 import os
+from datetime import datetime
+from pathlib import Path
+
 import torch
 import torch.nn as nn
 import torchvision
-from torchvision import transforms
-from flask import Flask, request, jsonify
+from flask import Flask, jsonify, request
 from flask_cors import CORS
 from PIL import Image
-import numpy as np
-import cv2
-import base64
-import io
-import json
-from datetime import datetime
+from torchvision import transforms
+
+BASE_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = BASE_DIR.parent
+UPLOADS_DIR = BASE_DIR / 'uploads'
+MODEL_PATH = PROJECT_ROOT / 'kaggle_training' / 'models' / 'best_rcnn_model.pth'
+ALLOWED_IMAGE_MIME_PREFIX = 'image/'
 
 app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16 MB upload limit
 CORS(app)  # Enable CORS for React frontend
 
 class FasterRCNNKidneyStone(nn.Module):
@@ -46,12 +52,15 @@ class KidneyStoneDetector:
     def __init__(self, model_path=None):
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         self.model = FasterRCNNKidneyStone(num_classes=2).to(self.device)
+        self.model_path = str(model_path) if model_path else None
+        self.model_loaded = False
         
         # Load the trained model if available
         if model_path and os.path.exists(model_path):
             try:
                 self.model.load_state_dict(torch.load(model_path, map_location=self.device))
                 print(f"Loaded trained model from {model_path}")
+                self.model_loaded = True
             except Exception as e:
                 print(f"Warning: Could not load model from {model_path}. Error: {e}")
                 print("Using pre-trained backbone only")
@@ -67,7 +76,7 @@ class KidneyStoneDetector:
         ])
         
         # Create uploads directory
-        os.makedirs('uploads', exist_ok=True)
+        UPLOADS_DIR.mkdir(exist_ok=True)
     
     def preprocess_image(self, image):
         """Preprocess image for model inference"""
@@ -140,9 +149,72 @@ class KidneyStoneDetector:
             'max_confidence': float(max(scores)) if len(scores) > 0 else 0.0
         }
 
+def parse_confidence_threshold(raw_value, default=0.5):
+    """Parse and validate the requested confidence threshold."""
+    if raw_value in (None, ''):
+        return default
+
+    try:
+        confidence_threshold = float(raw_value)
+    except (TypeError, ValueError):
+        raise ValueError('Confidence must be a number between 0.0 and 1.0.')
+
+    if not 0.0 <= confidence_threshold <= 1.0:
+        raise ValueError('Confidence must be between 0.0 and 1.0.')
+
+    return confidence_threshold
+
+def build_prediction_response(results, image, original_size, confidence_threshold):
+    """Build a consistent response payload for prediction endpoints."""
+    return {
+        'success': True,
+        'timestamp': datetime.now().isoformat(),
+        'image_info': {
+            'width': original_size[0],
+            'height': original_size[1],
+            'format': image.format or 'Unknown'
+        },
+        'model_info': {
+            'confidence_threshold': confidence_threshold,
+            'device': str(detector.device),
+            'model_loaded': detector.model_loaded
+        },
+        'results': results
+    }
+
+def load_image_from_upload(file_storage):
+    """Validate and load an uploaded image file."""
+    if file_storage.filename == '':
+        raise ValueError('No image selected')
+
+    if file_storage.mimetype and not file_storage.mimetype.startswith(ALLOWED_IMAGE_MIME_PREFIX):
+        raise ValueError('Unsupported file type. Please upload an image.')
+
+    try:
+        image = Image.open(file_storage.stream)
+        image.load()
+    except Exception as exc:
+        raise ValueError(f'Invalid image file: {exc}') from exc
+
+    return image, image.size
+
+def load_image_from_base64(encoded_image):
+    """Decode and load a base64 image string."""
+    if not encoded_image:
+        raise ValueError('No image data provided')
+
+    try:
+        image_payload = encoded_image.split(',', 1)[1] if ',' in encoded_image else encoded_image
+        image_data = base64.b64decode(image_payload)
+        image = Image.open(io.BytesIO(image_data))
+        image.load()
+    except Exception as exc:
+        raise ValueError(f'Invalid base64 image: {exc}') from exc
+
+    return image, image.size
+
 # Initialize the detector
-model_path = os.path.join('..', 'kaggle_training', 'models', 'best_rcnn_model.pth')
-detector = KidneyStoneDetector(model_path)
+detector = KidneyStoneDetector(str(MODEL_PATH))
 
 @app.route('/', methods=['GET'])
 def health_check():
@@ -152,6 +224,8 @@ def health_check():
         'service': 'Kidney Stone Detection API',
         'version': '1.0.0',
         'device': str(detector.device),
+        'model_loaded': detector.model_loaded,
+        'model_path': str(MODEL_PATH),
         'timestamp': datetime.now().isoformat()
     })
 
@@ -164,18 +238,18 @@ def predict():
             return jsonify({'error': 'No image file provided'}), 400
         
         file = request.files['image']
-        if file.filename == '':
-            return jsonify({'error': 'No image selected'}), 400
         
         # Get confidence threshold from request (optional)
-        confidence_threshold = float(request.form.get('confidence', 0.5))
+        try:
+            confidence_threshold = parse_confidence_threshold(request.form.get('confidence', 0.5))
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
         
         # Open and validate image
         try:
-            image = Image.open(file.stream)
-            original_size = image.size
-        except Exception as e:
-            return jsonify({'error': f'Invalid image file: {str(e)}'}), 400
+            image, original_size = load_image_from_upload(file)
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
         
         # Run detection
         results = detector.detect_kidney_stones(image, confidence_threshold)
@@ -183,21 +257,7 @@ def predict():
         if 'error' in results:
             return jsonify({'error': results['error']}), 500
         
-        # Add metadata
-        response = {
-            'success': True,
-            'timestamp': datetime.now().isoformat(),
-            'image_info': {
-                'width': original_size[0],
-                'height': original_size[1],
-                'format': image.format or 'Unknown'
-            },
-            'model_info': {
-                'confidence_threshold': confidence_threshold,
-                'device': str(detector.device)
-            },
-            'results': results
-        }
+        response = build_prediction_response(results, image, original_size, confidence_threshold)
         
         return jsonify(response)
         
@@ -215,14 +275,15 @@ def predict_base64():
         
         # Decode base64 image
         try:
-            image_data = base64.b64decode(data['image'].split(',')[1] if ',' in data['image'] else data['image'])
-            image = Image.open(io.BytesIO(image_data))
-            original_size = image.size
-        except Exception as e:
-            return jsonify({'error': f'Invalid base64 image: {str(e)}'}), 400
+            image, original_size = load_image_from_base64(data['image'])
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
         
         # Get confidence threshold
-        confidence_threshold = float(data.get('confidence', 0.5))
+        try:
+            confidence_threshold = parse_confidence_threshold(data.get('confidence', 0.5))
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
         
         # Run detection
         results = detector.detect_kidney_stones(image, confidence_threshold)
@@ -230,21 +291,7 @@ def predict_base64():
         if 'error' in results:
             return jsonify({'error': results['error']}), 500
         
-        # Add metadata
-        response = {
-            'success': True,
-            'timestamp': datetime.now().isoformat(),
-            'image_info': {
-                'width': original_size[0],
-                'height': original_size[1],
-                'format': image.format or 'Unknown'
-            },
-            'model_info': {
-                'confidence_threshold': confidence_threshold,
-                'device': str(detector.device)
-            },
-            'results': results
-        }
+        response = build_prediction_response(results, image, original_size, confidence_threshold)
         
         return jsonify(response)
         
@@ -259,6 +306,8 @@ def model_info():
         'num_classes': 2,
         'classes': ['background', 'kidney_stone'],
         'device': str(detector.device),
+        'model_loaded': detector.model_loaded,
+        'model_path': str(MODEL_PATH),
         'input_size': 'Variable (recommended: 512x512 or higher)',
         'confidence_threshold_default': 0.5
     })
@@ -266,9 +315,10 @@ def model_info():
 if __name__ == '__main__':
     print(f"Starting Kidney Stone Detection API...")
     print(f"Device: {detector.device}")
-    print(f"Model loaded: {'Yes' if os.path.exists(model_path) else 'No (using pretrained backbone)'}")
+    print(f"Model loaded: {'Yes' if detector.model_loaded else 'No (using pretrained backbone)'}")
+    print(f"Model path: {MODEL_PATH}")
     
     # Run the Flask app (configurable port via env var)
-    port = int(os.environ.get('PORT', '5001'))
+    port = int(os.environ.get('PORT', '5004'))
     debug = os.environ.get('FLASK_DEBUG', '1') == '1'
     app.run(host='0.0.0.0', port=port, debug=debug)

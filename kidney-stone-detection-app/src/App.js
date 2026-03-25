@@ -1,9 +1,11 @@
-import React, { useState, useCallback } from 'react';
+import React, { useCallback, useState } from 'react';
 import './App.css';
+import Footer from './components/Footer';
+import Header from './components/Header';
 import ImageUpload from './components/ImageUpload';
 import ResultsDisplay from './components/ResultsDisplay';
-import Header from './components/Header';
-import Footer from './components/Footer';
+
+const API_BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:5004';
 
 function App() {
   const [selectedImage, setSelectedImage] = useState(null);
@@ -17,17 +19,16 @@ function App() {
     setResults(null);
     setError(null);
 
-    // Create preview
     const reader = new FileReader();
-    reader.onload = (e) => {
-      setImagePreview(e.target.result);
+    reader.onload = (event) => {
+      setImagePreview(event.target?.result || null);
     };
     reader.readAsDataURL(file);
   }, []);
 
   const handleAnalyze = useCallback(async (confidenceThreshold = 0.5) => {
     if (!selectedImage) {
-      setError('Please select an image first');
+      setError('Please select an image before running analysis.');
       return;
     }
 
@@ -39,21 +40,23 @@ function App() {
       formData.append('image', selectedImage);
       formData.append('confidence', confidenceThreshold);
 
-      const apiBase = process.env.REACT_APP_API_URL || 'http://localhost:5000';
-      const response = await fetch(`${apiBase}/predict`, {
+      const response = await fetch(`${API_BASE_URL}/predict`, {
         method: 'POST',
         body: formData,
       });
 
-      const data = await response.json();
+      const data = await response.json().catch(() => null);
 
-      if (response.ok && data.success) {
+      if (response.ok && data?.success) {
         setResults(data);
-      } else {
-        setError(data.error || 'Analysis failed');
+        return;
       }
-    } catch (err) {
-      setError('Failed to connect to the server. Please make sure the backend is running.');
+
+      setError(data?.error || 'Analysis failed. Please try again with a different image.');
+    } catch {
+      setError(
+        `Failed to connect to the API at ${API_BASE_URL}. Start the Flask server or set REACT_APP_API_URL.`,
+      );
     } finally {
       setLoading(false);
     }
@@ -67,36 +70,46 @@ function App() {
   }, []);
 
   return (
-    <div className="App">
+    <div className="app-shell">
       <Header />
 
       <main className="main-content">
         <div className="container">
-          <div className="app-grid">
-            <div className="upload-section">
-              <ImageUpload
-                onImageSelect={handleImageSelect}
-                imagePreview={imagePreview}
-                loading={loading}
-                onAnalyze={handleAnalyze}
-                onReset={handleReset}
-                hasImage={!!selectedImage}
-              />
+          <section className="project-summary card">
+            <div>
+              <span className="section-eyebrow">Workflow</span>
+              <h2>Upload a scan, review detections, and inspect model metadata.</h2>
             </div>
 
-            <div className="results-section">
-              <ResultsDisplay
-                results={results}
-                error={error}
-                loading={loading}
-                imagePreview={imagePreview}
-              />
+            <div className="summary-tags">
+              <span className="summary-tag">Faster R-CNN inference</span>
+              <span className="summary-tag">Configurable confidence threshold</span>
+              <span className="summary-tag">Overlay and detection list</span>
             </div>
+          </section>
+
+          <div className="app-grid">
+            <ImageUpload
+              hasImage={Boolean(selectedImage)}
+              imagePreview={imagePreview}
+              loading={loading}
+              onAnalyze={handleAnalyze}
+              onImageSelect={handleImageSelect}
+              onReset={handleReset}
+              selectedFile={selectedImage}
+            />
+
+            <ResultsDisplay
+              error={error}
+              imagePreview={imagePreview}
+              loading={loading}
+              results={results}
+            />
           </div>
         </div>
       </main>
 
-      <Footer />
+      <Footer apiBaseUrl={API_BASE_URL} />
     </div>
   );
 }
